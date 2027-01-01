@@ -3326,15 +3326,9 @@ class TestDummyForwardOutputsPPRouting:
 
 
 class TestProfileRunDrafterWarmup:
-    @pytest.mark.parametrize(
-        ("captures_target", "expected_retained"),
-        [(False, True), (True, False)],
-    )
-    def test_profile_run_uses_drafter_target_output_lifetime(
+    def test_profile_run_retains_target_output_for_standalone_drafter(
         self,
         monkeypatch: pytest.MonkeyPatch,
-        captures_target: bool,
-        expected_retained: bool,
     ) -> None:
         class _Output:
             pass
@@ -3356,22 +3350,59 @@ class TestProfileRunDrafterWarmup:
         )
         runner._dummy_forward_outputs = target_outputs
         runner._drafter = SimpleNamespace(profile_warmup=profile_warmup)
-        runner._aux_capture = object() if captures_target else None
+        runner._aux_capture = None
         cache_readings = iter([100, 180])
+        clear_calls = []
         monkeypatch.setattr(mr.mx, "eval", lambda *_: None)
-        monkeypatch.setattr(mr.mx, "clear_cache", lambda: None)
+        monkeypatch.setattr(mr.mx, "clear_cache", lambda: clear_calls.append(1))
         monkeypatch.setattr(mr.mx, "get_cache_memory", lambda: next(cache_readings))
         monkeypatch.setattr(mr.mx, "set_cache_limit", lambda _n: None)
 
         runner.profile_run()
 
+        assert len(output_refs) == 1
         assert len(warmups) == 1
         warmed_runner, tokens, target_retained = warmups[0]
         assert warmed_runner is runner
         assert tokens.shape == (1, 4)
         assert tokens.dtype == mx.int32
-        assert target_retained is expected_retained
+        assert target_retained is True
         assert output_refs[0]() is None
+        assert len(clear_calls) == 2
+
+    def test_profile_run_skips_duplicate_target_forward_when_drafter_captures(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        target_calls = []
+        warmups = []
+
+        def profile_warmup(warmed_runner, tokens) -> None:
+            warmups.append((warmed_runner, tokens))
+
+        runner = make_stub_runner(
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=4)
+        )
+        runner._dummy_forward_outputs = lambda tokens: target_calls.append(tokens) or []
+        runner._drafter = SimpleNamespace(profile_warmup=profile_warmup)
+        runner._aux_capture = object()
+        cache_readings = iter([100, 180])
+        clear_calls = []
+        monkeypatch.setattr(mr.mx, "eval", lambda *_: None)
+        monkeypatch.setattr(mr.mx, "clear_cache", lambda: clear_calls.append(1))
+        monkeypatch.setattr(mr.mx, "get_cache_memory", lambda: next(cache_readings))
+        monkeypatch.setattr(mr.mx, "set_cache_limit", lambda _n: None)
+
+        overhead = runner.profile_run()
+
+        assert overhead == 80
+        assert target_calls == []
+        assert len(warmups) == 1
+        warmed_runner, tokens = warmups[0]
+        assert warmed_runner is runner
+        assert tokens.shape == (1, 4)
+        assert tokens.dtype == mx.int32
+        assert len(clear_calls) == 2
 
     def test_skips_encoder_profiling_when_multimodal_cannot_run(self) -> None:
         # No mm inputs and no explicit-positions requirement: an mm step can

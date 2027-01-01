@@ -1147,15 +1147,15 @@ class MetalModelRunner:
         mx.clear_cache()
         cache_before = mx.get_cache_memory()
         dummy_tokens = mx.zeros((1, warmup_len), dtype=mx.int32)
-        target_outputs = self._dummy_forward_outputs(dummy_tokens)
-        mx.eval(*target_outputs)
-        retain_target_outputs = self._aux_capture is None
-        if not retain_target_outputs:
-            # DFlash profiles its captured target forward below.
-            del target_outputs
-        if self._drafter is not None:
+        if self._aux_capture is not None and self._drafter is not None:
+            # Block drafters run their own captured target forward inside
+            # profile_warmup(), so skip the redundant first target pass.
             self._drafter.profile_warmup(self, dummy_tokens)
-        if retain_target_outputs:
+        else:
+            target_outputs = self._dummy_forward_outputs(dummy_tokens)
+            mx.eval(*target_outputs)
+            if self._drafter is not None:
+                self._drafter.profile_warmup(self, dummy_tokens)
             del target_outputs
         # The vision encoder runs outside the text forward; profile it too so
         # the buffer-cache cap covers one encoder pass (the runner encodes
@@ -1165,6 +1165,7 @@ class MetalModelRunner:
         mx.synchronize()
         overhead = mx.get_cache_memory() - cache_before
         mx.set_cache_limit(overhead)
+        mx.clear_cache()
         if self._expert_store is not None:
             # The dummy batch routes every token to the same top_k experts,
             # so profiling sees little of the expert memory. The plan reserves
