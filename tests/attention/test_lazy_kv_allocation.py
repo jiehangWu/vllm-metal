@@ -247,3 +247,20 @@ def test_unwritten_slots_never_reach_the_output(ctx: int):
     nan_filled = _run_decode(ctx, tail_is_nan=True)
     assert bool(mx.all(mx.isfinite(nan_filled)))
     assert bool(mx.array_equal(zeroed, nan_filled))
+
+
+def test_lazy_storage_zeroes_null_block_on_init_and_reallocate():
+    """Physical block 0 (null_block) is zeroed so SWA kernels reading pre-window
+    slots in a shared KV tile never hit IEEE 0.0 * NaN."""
+    config = _attention_config(num_blocks=4)
+    storage = KVCacheStorage(config)
+    for tensor in storage.tensors.values():
+        assert not tensor[0].any()
+
+    # Poison block 0, release, and reallocate: block 0 must come back zeroed.
+    for tensor in storage.tensors.values():
+        tensor[0].fill_(float("nan"))
+    storage.release()
+    storage.reallocate()
+    for tensor in storage.tensors.values():
+        assert not tensor[0].any()

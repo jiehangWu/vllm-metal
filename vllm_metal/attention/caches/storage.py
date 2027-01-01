@@ -172,7 +172,6 @@ class KVCacheStorage:
                 for i in range(len(tensor.layers))
             }
         )
-        self._wrap_buffers()
         # CoW/zeroing cover physical bytes exactly once. Layer-outer layouts
         # place a logical block in disjoint regions of this one allocation.
         regions = {}
@@ -186,7 +185,22 @@ class KVCacheStorage:
                     (tensor.block_stride, 1),
                     offset,
                 )
-        self.pages = CacheViews(self, list(regions.values()))
+        self._region_tensors = list(regions.values())
+        self._zero_null_block()
+        self._wrap_buffers()
+        self.pages = CacheViews(self, self._region_tensors)
+
+    def _zero_null_block(self) -> None:
+        """Zero physical block 0 (vLLM's null_block) while keeping blocks 1..N-1 lazy.
+
+        Sliding-window tiled and NAX kernels start at floor(min_window_pos / TILE_KV),
+        so pre-window slots in the first tile can load V from null_block (block 0)
+        before masking scores to -inf; IEEE 0.0 * NaN/Inf would otherwise poison
+        the output when the backing store is allocated uninitialized.
+        """
+        if self.config.num_blocks > 0 and not self.config.needs_kv_cache_zeroing:
+            for region in self._region_tensors:
+                region[0].zero_()
 
     def _wrap_buffers(self) -> None:
         from vllm_metal.metal import get_ops
@@ -233,6 +247,8 @@ class KVCacheStorage:
         self._backing.resize_(self.nbytes)
         if self.config.needs_kv_cache_zeroing:
             self._raw.zero_()
+        else:
+            self._zero_null_block()
         self._wrap_buffers()
 
     def depend(self, arrays: Sequence[mx.array]) -> None:
