@@ -294,6 +294,7 @@ def make_stub_runner(
         "hybrid_runtime_plan": None,
         "inkling2_plan": None,
         "_paged_scheduler_group_indices": (),
+        "_drafter_extra_scheduler_group_indices": (),
         "_paged_group_block_sizes": (),
         "_paged_state_group_indices": (),
         "_state_block_ids_by_req": {},

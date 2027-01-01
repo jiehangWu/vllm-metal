@@ -466,6 +466,7 @@ class MetalModelRunner:
         # Paged attention state (set by worker during cache initialization)
         self._paged_attention_runtime: PagedAttentionRuntime | None = None
         self._paged_scheduler_group_indices: tuple[int, ...] = ()
+        self._drafter_extra_scheduler_group_indices: tuple[int, ...] = ()
         self._paged_group_block_sizes: tuple[int, ...] = ()
         self._paged_state_group_indices: tuple[int, ...] = ()
         self._paged_request_seq_lens: dict[str, int] = {}  # req_id → seq_len
@@ -1297,16 +1298,45 @@ class MetalModelRunner:
         """Record the initialized paged-attention backend owned by this runner."""
         self._paged_attention_runtime = backend
         self._paged_scheduler_group_indices = backend.kv_scheduler_group_indices()
+        self._drafter_extra_scheduler_group_indices = ()
         self._paged_group_block_sizes = backend.kv_group_block_sizes()
         self._paged_state_group_indices = backend.state_scheduler_group_indices()
+
+    def register_drafter_scheduler_groups(
+        self, scheduler_group_indices: Sequence[int]
+    ) -> tuple[int, ...]:
+        """Track drafter KV groups in ``state.block_ids`` and return local indices.
+
+        Groups already owned by the target runtime keep their existing index;
+        drafter-only groups are appended after target groups so target
+        ``ctx.kv_groups`` indices stay aligned with
+        ``self._paged_group_block_sizes``.
+        """
+        existing_extra = getattr(self, "_drafter_extra_scheduler_group_indices", ())
+        tracked = list(self._paged_scheduler_group_indices) + list(existing_extra)
+        extra = list(existing_extra)
+        local: list[int] = []
+        for group_index in scheduler_group_indices:
+            if group_index in tracked:
+                local.append(tracked.index(group_index))
+            else:
+                local.append(len(tracked))
+                tracked.append(group_index)
+                extra.append(group_index)
+        self._drafter_extra_scheduler_group_indices = tuple(extra)
+        return tuple(local)
 
     def _copy_paged_block_ids(
         self, block_ids: Sequence[Sequence[int]]
     ) -> list[list[int]]:
-        """Copy scheduler cache groups owned by the installed paged runtime."""
-        return self._copy_group_block_ids(
-            block_ids, self._paged_scheduler_group_indices
+        """Copy scheduler cache groups owned by the paged runtime and drafter."""
+        extra = getattr(self, "_drafter_extra_scheduler_group_indices", ())
+        group_indices = (
+            self._paged_scheduler_group_indices + extra
+            if extra
+            else self._paged_scheduler_group_indices
         )
+        return self._copy_group_block_ids(block_ids, group_indices)
 
     def _copy_state_block_ids(
         self, block_ids: Sequence[Sequence[int]]

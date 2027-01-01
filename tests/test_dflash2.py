@@ -398,3 +398,281 @@ def test_modelopt_nvfp4_draft_loads_and_drafts(tmp_path: Path):
     save_torch(tensors, str(tmp_path / "model.safetensors"))
     with pytest.raises(ValueError, match="non-finite"):
         load_dflash2(tmp_path, target_config=target_raw)
+
+
+def test_dflash2_swa_eviction_and_prefix_hit_match_full_attention(tmp_path: Path):
+    """DFlash2 with SlidingWindowManager matches full-attention paged DFlash2
+    past window eviction and across a prefix-cache hit with leading null blocks."""
+    from vllm import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_planning import (
+        get_kv_cache_config_from_groups,
+        get_kv_cache_groups,
+    )
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
+    from vllm.v1.request import Request
+
+    from tests.stub_runner import _grouping_config
+    from vllm_metal.attention.caches.storage import KVCacheStorage
+    from vllm_metal.v1.model_runner import PrefillRequest, RequestState
+    from vllm_metal.v1.spec_decode.proposer import ProposeContext
+
+    target_raw, target = _tiny_inkling2_target()
+    # Window=16 with block_size=8 and prompt length 44 crosses multiple SWA
+    # evictions (blocks 0..2 evicted to null_block=0).
+    draft = _save_dflash2_checkpoint(
+        tmp_path, _tiny_native_dflash2_raw(sliding_window=16), target_raw
+    )
+    spec = dflash2_spec(draft, target_model=target)
+    width = 5
+
+    def build_proposer(*, allow_sliding_window: bool):
+        proposer = BlockDraftProposer(
+            spec,
+            num_draft_tokens=width,
+            controller=SpeculativeDecodeController(),
+            enable_prefix_caching=True,
+        )
+        target_spec = AttentionSpec(
+            block_size=8, num_kv_heads=1, head_size=128, dtype=torch.float16
+        )
+        layer_configs: dict[str, KVCacheLayerConfig] = {
+            "layers.0.self_attn": (
+                SlidingWindowManager.layer_config(target_spec, sliding_window=16)
+                if allow_sliding_window
+                else FullAttentionManager.layer_config(target_spec)
+            ),
+            "layers.1.self_attn": FullAttentionManager.layer_config(target_spec),
+        }
+        layer_configs.update(
+            proposer.kv_layer_configs(8, allow_sliding_window=allow_sliding_window)
+        )
+        grouping = _grouping_config(8, 128)
+        kv_cfg = get_kv_cache_config_from_groups(
+            grouping, get_kv_cache_groups(grouping, layer_configs), num_blocks=64
+        )
+        kv_cfg.kv_cache_layout = "LBNHC"
+        storage = KVCacheStorage(kv_cfg)
+        for tensor in storage.tensors.values():
+            assert not tensor[0].any()
+            tensor[1:].fill_(float("nan"))
+        draft_groups = tuple(
+            dict.fromkeys(
+                idx
+                for name in proposer.layer_names
+                for idx, group in enumerate(kv_cfg.kv_cache_groups)
+                if name in group.layer_names
+            )
+        )
+        proposer.bind_cache(storage, group_index=draft_groups, max_model_len=64)
+        manager = KVCacheManager(
+            kv_cfg,
+            max_model_len=64,
+            scheduler_block_size=8,
+            hash_block_size=8,
+            enable_caching=True,
+            num_hash_lookahead_tokens=0,
+        )
+        return proposer, manager, draft_groups
+
+    init_none_hash(sha256)
+    swa_proposer, swa_manager, swa_draft_groups = build_proposer(
+        allow_sliding_window=True
+    )
+    full_proposer, full_manager, _ = build_proposer(allow_sliding_window=False)
+
+    mx.random.seed(71)
+    feats = [
+        (mx.random.normal((1, 44, 128)) * 0.25).astype(mx.float16) for _ in range(4)
+    ]
+    tail = [
+        (mx.random.normal((1, 4, 128)) * 0.25).astype(mx.float16) for _ in range(4)
+    ]
+    full_r2 = [
+        mx.concatenate([f[:, :40, :], t], axis=1)
+        for f, t in zip(feats, tail, strict=True)
+    ]
+    anchor = 19
+
+    def make_req(req_id: str, tokens: list[int]) -> Request:
+        return Request(
+            req_id,
+            tokens,
+            SamplingParams(temperature=0.0, max_tokens=16),
+            None,
+            block_hasher=get_request_block_hasher(8, sha256, num_hash_lookahead_tokens=0),
+        )
+
+    def run_single_shot(proposer, manager, req_id: str, tokens: list[int], req_feats):
+        req = make_req(req_id, tokens)
+        assert (
+            manager.allocate_slots(req, len(tokens), num_lookahead_tokens=width + 1)
+            is not None
+        )
+        block_ids = [list(g) for g in manager.get_blocks(req_id).get_block_ids()]
+        state = RequestState(
+            token_ids=[*tokens, anchor],
+            prompt_len=len(tokens),
+            sampling_params=req.sampling_params,
+            block_ids=block_ids,
+        )
+        proposed = proposer.propose(
+            ProposeContext(
+                target_hidden_states=None,
+                target_aux_hidden_states=tuple(f[0] for f in req_feats),
+                decode_reqs=[],
+                decode_segments=[],
+                decode_token_ids=[],
+                prefill_reqs=[
+                    PrefillRequest(
+                        req_id=req_id,
+                        token_ids=list(tokens),
+                        sampling_params=req.sampling_params,
+                        block_ids=block_ids,
+                        generator=None,
+                        prompt_len=len(tokens),
+                        start_pos=0,
+                        full_prompt_token_ids=None,
+                    )
+                ],
+                prefill_token_ids=[anchor],
+                prefill_result_modes=["final"],
+                request_states={req_id: state},
+                cu_seqlens=[0, len(tokens)],
+                num_decode_segments=0,
+                num_speculative_tokens=width,
+                finished_req_ids=set(),
+            )
+        )
+        manager.free(req)
+        proposer.release_requests({req_id})
+        assert proposed is not None
+        return proposed.draft_token_ids[0]
+
+    expected_r1 = run_single_shot(
+        full_proposer, full_manager, "ref1", list(range(1, 45)), feats
+    )
+    expected_r2 = run_single_shot(
+        full_proposer,
+        full_manager,
+        "ref2",
+        list(range(1, 41)) + [70, 71, 72, 73],
+        full_r2,
+    )
+
+    # Request 1 on SWA: chunked prefill of 44 tokens in chunks of 16, 16, 12 so
+    # remove_skipped_blocks evicts earlier SWA blocks mid-prefill.
+    req1 = make_req("r1", list(range(1, 45)))
+    pos = 0
+    for chunk in (16, 16, 12):
+        assert (
+            swa_manager.allocate_slots(req1, chunk, num_lookahead_tokens=width + 1)
+            is not None
+        )
+        final = pos + chunk == 44
+        block_ids = [list(g) for g in swa_manager.get_blocks("r1").get_block_ids()]
+        state = RequestState(
+            token_ids=list(req1.prompt_token_ids[: pos + chunk])
+            + ([anchor] if final else []),
+            prompt_len=44,
+            sampling_params=req1.sampling_params,
+            block_ids=block_ids,
+        )
+        ctx = ProposeContext(
+            target_hidden_states=None,
+            target_aux_hidden_states=tuple(f[0, pos : pos + chunk] for f in feats),
+            decode_reqs=[],
+            decode_segments=[],
+            decode_token_ids=[],
+            prefill_reqs=[
+                PrefillRequest(
+                    req_id="r1",
+                    token_ids=list(req1.prompt_token_ids[pos : pos + chunk]),
+                    sampling_params=req1.sampling_params,
+                    block_ids=block_ids,
+                    generator=None,
+                    prompt_len=44 if final else None,
+                    start_pos=pos,
+                    full_prompt_token_ids=None,
+                )
+            ],
+            prefill_token_ids=[anchor],
+            prefill_result_modes=["final" if final else "intermediate"],
+            request_states={"r1": state},
+            cu_seqlens=[0, chunk],
+            num_decode_segments=0,
+            num_speculative_tokens=width,
+            finished_req_ids=set(),
+        )
+        proposed = swa_proposer.propose(ctx)
+        if final:
+            assert proposed is not None
+            # Confirm earlier blocks were evicted to null_block=0 in the SWA group.
+            assert block_ids[swa_draft_groups[0]][0] == 0
+            np.testing.assert_array_equal(proposed.draft_token_ids[0], expected_r1)
+        else:
+            assert proposed is None
+        pos += chunk
+        req1.num_computed_tokens = pos
+    swa_manager.free(req1)
+    swa_proposer.release_requests({"r1"})
+
+    # Request 2 on SWA: shares the first 40 tokens (prefix hit with leading
+    # null_block=0 entries in the SWA draft group) + 4 fresh tail tokens.
+    req2 = make_req("r2", list(range(1, 41)) + [70, 71, 72, 73])
+    cached, hit, _ = swa_manager.get_computed_blocks(req2)
+    assert hit == 40
+    assert (
+        swa_manager.allocate_slots(
+            req2,
+            4,
+            num_new_computed_tokens=hit,
+            new_computed_blocks=cached,
+            num_lookahead_tokens=width + 1,
+        )
+        is not None
+    )
+    block_ids_r2 = [list(g) for g in swa_manager.get_blocks("r2").get_block_ids()]
+    assert block_ids_r2[swa_draft_groups[0]][0] == 0
+    state_r2 = RequestState(
+        token_ids=[*req2.prompt_token_ids, anchor],
+        prompt_len=44,
+        sampling_params=req2.sampling_params,
+        block_ids=block_ids_r2,
+    )
+    proposed_r2 = swa_proposer.propose(
+        ProposeContext(
+            target_hidden_states=None,
+            target_aux_hidden_states=tuple(t[0] for t in tail),
+            decode_reqs=[],
+            decode_segments=[],
+            decode_token_ids=[],
+            prefill_reqs=[
+                PrefillRequest(
+                    req_id="r2",
+                    token_ids=[70, 71, 72, 73],
+                    sampling_params=req2.sampling_params,
+                    block_ids=block_ids_r2,
+                    generator=None,
+                    prompt_len=44,
+                    start_pos=hit,
+                    full_prompt_token_ids=None,
+                )
+            ],
+            prefill_token_ids=[anchor],
+            prefill_result_modes=["final"],
+            request_states={"r2": state_r2},
+            cu_seqlens=[0, 4],
+            num_decode_segments=0,
+            num_speculative_tokens=width,
+            finished_req_ids=set(),
+        )
+    )
+    assert proposed_r2 is not None
+    np.testing.assert_array_equal(proposed_r2.draft_token_ids[0], expected_r2)

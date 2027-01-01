@@ -828,3 +828,194 @@ class TestUpstreamAttentionStorage:
         assert cache.block_size_for_layer(0) == cache_block_size
         assert kernel_block_size == 32
         assert mx.allclose(output, reference, atol=0.03, rtol=0.02).item()
+
+
+class TestMixedWindowBlockDrafterGrouping:
+    """Mixed full/sliding targets paired with windowed block drafters."""
+
+    @staticmethod
+    def _make_drafter(
+        *,
+        num_layers: int = 2,
+        num_kv_heads: int = 8,
+        head_dim: int = 128,
+        sliding_window: int | None = 64,
+        block_anchored_window: bool = False,
+    ):
+        from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+        from vllm_metal.v1.spec_decode.block.paged import (
+            BlockDraftGeometry,
+            BlockDraftSpec,
+        )
+        from vllm_metal.v1.spec_decode.block.proposer import BlockDraftProposer
+
+        spec = BlockDraftSpec(
+            geometry=BlockDraftGeometry(
+                name="DFlash2",
+                hidden_size=128,
+                vocab_size=128,
+                num_hidden_layers=num_layers,
+                num_attention_heads=32,
+                num_key_value_heads=num_kv_heads,
+                head_dim=head_dim,
+                max_position_embeddings=512,
+                block_size=16,
+                target_layer_ids=(1,),
+                context_windows=(sliding_window,) * num_layers,
+                causal_blocks=False,
+                activation_dtype=mx.bfloat16,
+                block_anchored_window=block_anchored_window,
+            ),
+            mixer=SimpleNamespace(mix_contexts=lambda features: features),
+            layers=SimpleNamespace(),
+            head=SimpleNamespace(extra_slots=1),
+            capture_factory=lambda target: target,
+        )
+        return BlockDraftProposer(
+            spec,
+            num_draft_tokens=4,
+            controller=SpeculativeDecodeController(),
+            enable_prefix_caching=True,
+        )
+
+    def _make_runner(
+        self,
+        *,
+        disable_hybrid_manager: bool = False,
+        drafter=None,
+    ):
+        num_layers = 12
+        layer_types = [
+            "full_attention" if (i + 1) % 4 == 0 else "sliding_attention"
+            for i in range(num_layers)
+        ]
+        args = {
+            "model_type": "olmo3",
+            "num_hidden_layers": num_layers,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "layer_types": layer_types,
+            "sliding_window": 64,
+        }
+        adapter = DefaultModelAdapter()
+        config = vllm_config_for_kv_grouping()
+        config.model_config = SimpleNamespace(
+            max_model_len=512,
+            original_max_model_len=512,
+            supports_kv_cache_grouping=False,
+        )
+        config.scheduler_config.disable_hybrid_kv_cache_manager = disable_hybrid_manager
+        config.scheduler_config.max_num_batched_tokens = 64
+        config.cache_config.block_size = 16
+        config.speculative_config = SimpleNamespace(
+            method="dflash",
+            num_speculative_tokens=4,
+            speculator_config=SimpleNamespace(num_prefill_lookahead_tokens=0),
+        )
+        return make_stub_runner(
+            model_args=args,
+            num_layers=num_layers,
+            num_kv_cache_layers=num_layers,
+            num_kv_heads=2,
+            head_dim=128,
+            kv_cache_dtype=mx.bfloat16,
+            vllm_config=config,
+            cache_config=config.cache_config,
+            scheduler_config=config.scheduler_config,
+            model=SimpleNamespace(
+                layers=[SimpleNamespace(self_attn=object()) for _ in range(num_layers)]
+            ),
+            sliding_window_per_layer=adapter.build_sliding_window_per_layer(
+                args, num_layers
+            ),
+            _drafter=drafter or self._make_drafter(),
+        )
+
+    def test_mixed_window_target_and_dflash2_preserve_swa_groups(
+        self, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(
+            "vllm_metal.v1.cache_policy.get_config",
+            lambda: MetalConfig(mlx_device="gpu"),
+        )
+        runner = self._make_runner()
+
+        layer_configs = runner.get_kv_cache_layer_configs()
+        assert (
+            sum(
+                lc.manager_cls is SlidingWindowManager
+                for name, lc in layer_configs.items()
+                if name.startswith("layers.")
+            )
+            == 9
+        )
+        assert (
+            sum(
+                lc.manager_cls is FullAttentionManager
+                for name, lc in layer_configs.items()
+                if name.startswith("layers.")
+            )
+            == 3
+        )
+        for name in runner._drafter.layer_names:
+            lc = layer_configs[name]
+            assert lc.is_draft is True
+            assert lc.manager_cls is SlidingWindowManager
+            assert lc.manager_config.params.sliding_window == 64
+            assert lc.manager_config.params.extra_retained_tokens == 0
+
+        budget = 64 * 1024 * 1024
+        grouped = plan_kv_cache(
+            runner.vllm_config,
+            [layer_configs],
+            [budget],
+            get_global_kv_cache_groups(runner.vllm_config, [layer_configs]),
+        )[1][0]
+        grouped.kv_cache_layout = runner.cache_config.kv_cache_layout
+
+        # 3 full + 3x3 sliding target groups (block_size scaled 16 -> 64 to
+        # match the 8-KV-head draft page) + 1 windowed draft group (block_size=16).
+        assert len(grouped.kv_cache_groups) == 5
+        runner.initialize_kv_cache(grouped)
+
+        backend = runner.paged_attention_runtime
+        assert isinstance(backend, SDPAPagedAttentionRuntime)
+        assert runner._paged_scheduler_group_indices == (0, 1, 2, 3)
+        assert runner._paged_group_block_sizes == (64, 64, 64, 64)
+        assert runner._drafter_extra_scheduler_group_indices == (4,)
+        assert runner._drafter._group_indices == (4,)
+        assert runner._drafter.cache is not None
+        assert runner._drafter.cache.block_size == 16
+        assert runner._copy_paged_block_ids(
+            [[10], [20], [30], [40], [50]]
+        ) == [[10], [20], [30], [40], [50]]
+
+    def test_block_anchored_drafter_retains_extra_token(self, monkeypatch) -> None:
+        monkeypatch.setattr(
+            "vllm_metal.v1.cache_policy.get_config",
+            lambda: MetalConfig(mlx_device="gpu"),
+        )
+        drafter = self._make_drafter(block_anchored_window=True)
+        runner = self._make_runner(drafter=drafter)
+
+        layer_configs = runner.get_kv_cache_layer_configs()
+        for name in drafter.layer_names:
+            params = layer_configs[name].manager_config.params
+            assert isinstance(params, SlidingWindowManager.Params)
+            assert params.sliding_window == 64
+            assert params.extra_retained_tokens == 1
+
+    def test_disabled_hybrid_manager_falls_back_to_full_attention(
+        self, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(
+            "vllm_metal.v1.cache_policy.get_config",
+            lambda: MetalConfig(mlx_device="gpu"),
+        )
+        runner = self._make_runner(disable_hybrid_manager=True)
+
+        layer_configs = runner.get_kv_cache_layer_configs()
+        assert all(
+            lc.manager_cls is FullAttentionManager for lc in layer_configs.values()
+        )

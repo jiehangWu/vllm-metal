@@ -523,6 +523,8 @@ class ModelCachePolicy:
             return True
         sliding_windows = self._runner.sliding_window_per_layer
         vllm_config = self._runner.vllm_config
+        spec = vllm_config.speculative_config
+        spec_allows_grouped = spec is None or spec.method in ("dflash", "dspark")
         return (
             # Mixed attention windows need grouped allocation even when all
             # layers have the same head geometry (for example, OLMo 3).
@@ -530,13 +532,34 @@ class ModelCachePolicy:
             and self._runner._yoco_cache_mapping is None
             and not self._runner.is_mla
             and not self._use_turboquant(get_config())
-            and self._runner.vllm_config.speculative_config is None
+            and spec_allows_grouped
             and self._runner._gemma4_mtp_assistant is None
             and not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
             and vllm_config.cache_config.num_gpu_blocks_override is None
             and any(window >= 0 for window in sliding_windows)
             and any(window < 0 for window in sliding_windows)
         )
+
+    def _drafter_kv_layer_configs(
+        self,
+        *,
+        block_size: int,
+        allow_sliding_window: bool,
+    ) -> dict[str, KVCacheLayerConfig]:
+        """Build KV cache layer configs for the configured block drafter."""
+        drafter = self._runner._drafter
+        if drafter is None:
+            return {}
+        kv_layer_configs = getattr(drafter, "kv_layer_configs", None)
+        if callable(kv_layer_configs):
+            return kv_layer_configs(
+                block_size, allow_sliding_window=allow_sliding_window
+            )
+        full = FullAttentionManager.config()
+        return {
+            name: KVCacheLayerConfig(full, spec, is_draft=True)
+            for name, spec in drafter.kv_specs(block_size).items()
+        }
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """Build the scheduler-visible KV cache specification."""
@@ -561,11 +584,16 @@ class ModelCachePolicy:
         if inkling_plan is not None:
             inkling_configs = inkling_plan.cache_layer_configs(block_size, torch_dtype)
             if self._runner._drafter is not None:
-                full = FullAttentionManager.config()
-                for name, spec in self._runner._drafter.kv_specs(block_size).items():
-                    inkling_configs[name] = KVCacheLayerConfig(
-                        full, spec, is_draft=True
+                vllm_config = self._runner.vllm_config
+                inkling_configs.update(
+                    self._drafter_kv_layer_configs(
+                        block_size=block_size,
+                        allow_sliding_window=(
+                            not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+                            and vllm_config.cache_config.num_gpu_blocks_override is None
+                        ),
                     )
+                )
             return inkling_configs
         config = get_config()
         use_turboquant = self._use_turboquant(config)
@@ -635,10 +663,22 @@ class ModelCachePolicy:
         draft_specs = self._draft_layer_specs(
             block_size=block_size, torch_dtype=torch_dtype
         )
-        if self._runner._drafter is not None:
-            draft_specs.update(self._runner._drafter.kv_specs(block_size))
         for name, spec in draft_specs.items():
             configs[name] = KVCacheLayerConfig(full, spec, is_draft=True)
+        if self._runner._drafter is not None:
+            vllm_config = self._runner.vllm_config
+            allow_draft_swa = (
+                not use_turboquant
+                and not self._runner.is_mla
+                and not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+                and vllm_config.cache_config.num_gpu_blocks_override is None
+            )
+            configs.update(
+                self._drafter_kv_layer_configs(
+                    block_size=block_size,
+                    allow_sliding_window=allow_draft_swa,
+                )
+            )
         return configs
 
     def _state_layer_spec(self, kind: StateKindPlan) -> MambaSpec:
@@ -815,9 +855,10 @@ class ModelCachePolicy:
             groups = self._scheduler_group_indices_for_layers(
                 kv_cache_config, tuple(drafter_specs)
             )
+            local_groups = self._runner.register_drafter_scheduler_groups(groups)
             drafter.bind_cache(
                 storage,
-                group_index=groups,
+                group_index=local_groups,
                 max_model_len=self._runner.model_config.max_model_len,
             )
 

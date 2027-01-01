@@ -11,7 +11,15 @@ from typing import TYPE_CHECKING
 import mlx.core as mx
 import mlx.nn as nn
 from vllm.logger import init_logger
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheLayerConfig,
+    KVCacheSpec,
+)
 
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.config import (
@@ -358,6 +366,32 @@ class BlockDraftProposer:
             )
             for name in self.layer_names
         }
+
+    def kv_layer_configs(
+        self,
+        block_size: int,
+        *,
+        allow_sliding_window: bool = True,
+    ) -> dict[str, KVCacheLayerConfig]:
+        """Build per-layer KV cache configs for this block drafter."""
+        cfg = self.spec.geometry
+        specs = self.kv_specs(block_size)
+        full = FullAttentionManager.config()
+        # Block-anchored windows attend back to ``context_len - window`` (one
+        # token further than standard per-query ``context_len - (window - 1)``).
+        extra_retained = 1 if cfg.block_anchored_window else 0
+        configs: dict[str, KVCacheLayerConfig] = {}
+        for name, window in zip(self.layer_names, cfg.context_windows, strict=True):
+            manager = (
+                SlidingWindowManager.config(
+                    sliding_window=window,
+                    extra_retained_tokens=extra_retained,
+                )
+                if allow_sliding_window and window is not None
+                else full
+            )
+            configs[name] = KVCacheLayerConfig(manager, specs[name], is_draft=True)
+        return configs
 
     def bind_cache(
         self,
