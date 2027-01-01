@@ -6,8 +6,10 @@
 </p>
 
 <p align="center">
-| <a href="https://docs.vllm.ai/projects/vllm-metal/en/latest/"><b>Documentation</b></a> | <a href="https://docs.vllm.ai/projects/vllm-metal/en/latest/recipes/"><b>Recipes by Mac memory</b></a> | <a href="https://vllm.ai/blog/2026-09-22-vllm-metal-v0-28-0"><b>Blog</b></a> | <a href="https://slack.vllm.ai/"><b>Developer Slack</b></a> (#hw-metal) |
+| <a href="FORK_CHANGES.md"><b>Fork Changes</b></a> | <a href="https://docs.vllm.ai/projects/vllm-metal/en/latest/"><b>Documentation</b></a> | <a href="https://docs.vllm.ai/projects/vllm-metal/en/latest/recipes/"><b>Recipes by Mac memory</b></a> | <a href="https://vllm.ai/blog/2026-09-22-vllm-metal-v0-28-0"><b>Blog</b></a> | <a href="https://slack.vllm.ai/"><b>Developer Slack</b></a> (#hw-metal) |
 </p>
+
+> **Fork note:** This fork adds memory and speculative-decoding optimizations for Apple Silicon (NVFP4 DFlash-2 streaming finiteness check, lazy `null_block` zeroing, grouped `SWA=2048` KV cache for block drafters, and `profile_run()` deduplication). See [FORK_CHANGES.md](FORK_CHANGES.md) for commit details and M6 24 GB benchmarks.
 
 vLLM Metal is a plugin that enables vLLM to run on Apple Silicon Macs using MLX as the primary compute backend. It unifies MLX and PyTorch under a single lowering path.
 
