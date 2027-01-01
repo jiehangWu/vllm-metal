@@ -293,6 +293,7 @@ def load_nvfp4_draft_weights(
     weights = {key_map(key): value for key, value in stored.items()}
     if len(weights) != len(stored):
         raise ValueError(f"{model_name} checkpoint tensor names collide after renaming")
+    del stored
     packed = {
         key.removesuffix(".weight_scale_2")
         for key in weights
@@ -313,6 +314,7 @@ def load_nvfp4_draft_weights(
     nn.quantize(model, **nvfp4, class_predicate=lambda name, _: name in packed)
     replace_scaled_quantized_linears(model, weights)
     model.load_weights(list(weights.items()), strict=True)
+    del weights
     _evaluate_finite(model, model_name)
 
 
@@ -335,19 +337,23 @@ def _evaluate_finite(model: nn.Module, model_name: str) -> None:
     model.eval()
     mx.eval(model.parameters())
     parameters = cast(list[tuple[str, mx.array]], tree_flatten(model.parameters()))
-    floats = [t for _, t in parameters if mx.issubdtype(t.dtype, mx.floating)]
-    # Packed weights are integers, so check them dequantized to cover their scales.
-    packed = [
-        mx.dequantize(
-            m["weight"],
-            m["scales"],
-            m.get("biases"),
-            group_size=m.group_size,
-            bits=m.bits,
-            mode=m.mode,
-        )
-        for _, m in model.named_modules()
-        if "scales" in m
-    ]
-    if not all(bool(mx.all(mx.isfinite(t))) for t in floats + packed):
-        raise ValueError(f"{model_name} checkpoint contains non-finite weights")
+    for _, t in parameters:
+        if mx.issubdtype(t.dtype, mx.floating) and not bool(mx.all(mx.isfinite(t))):
+            raise ValueError(f"{model_name} checkpoint contains non-finite weights")
+    # Packed weights are integers, so check them dequantized one layer at a time
+    # to avoid materializing every dequantized layer in unified memory at once.
+    for _, m in model.named_modules():
+        if "scales" in m:
+            deq = mx.dequantize(
+                m["weight"],
+                m["scales"],
+                m.get("biases"),
+                group_size=m.group_size,
+                bits=m.bits,
+                mode=m.mode,
+            )
+            ok = bool(mx.all(mx.isfinite(deq)))
+            del deq
+            if not ok:
+                raise ValueError(f"{model_name} checkpoint contains non-finite weights")
+    mx.clear_cache()
